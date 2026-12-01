@@ -150,11 +150,6 @@ public partial class MainWindow
     private async void BtnMakerIde_Click(object sender, RoutedEventArgs e)
     {
         if (_makerBusy) return;
-        if (!AppInstaller.WingetAvailable)
-        {
-            MakerIdeResult.Text = "O winget não foi encontrado: abra SYNC TOOLS › Instalar apps para ver como resolver, ou baixe a IDE no site.";
-            return;
-        }
         if (MakerDrivers.IdeRunning)
         {
             MakerIdeResult.Text = "Feche a Arduino IDE antes (salve o sketch) e clique de novo.";
@@ -166,7 +161,9 @@ public partial class MainWindow
         MakerIdeResult.Text = installed ? "Atualizando a Arduino IDE… (pode levar alguns minutos)" : "Instalando a Arduino IDE… (pode levar alguns minutos)";
         try
         {
-            var (ok, msg) = await AppInstaller.InstallAsync(app, CancellationToken.None, upgrade: installed);
+            // Se o winget estiver ausente ou com as fontes quebradas (pós-formatação), o InstallAsync repara antes.
+            var progress = new Progress<string>(m => MakerIdeResult.Text = m);
+            var (ok, msg) = await AppInstaller.InstallAsync(app, CancellationToken.None, upgrade: installed, progress: progress);
             // "upgrade" sem versão nova responde com o código de "nada para atualizar"
             MakerIdeResult.Text = installed && ok && msg != "Instalado." ? "A IDE já está na versão mais recente." : msg;
         }

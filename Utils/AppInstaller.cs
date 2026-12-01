@@ -316,35 +316,236 @@ public static class AppInstaller
     }
 
     /// <summary>Instala um app em silêncio (via winget ou download direto do GitHub Releases).</summary>
-    public static async Task<(bool Ok, string Message)> InstallAsync(InstallableApp app, CancellationToken ct, bool upgrade = false)
+    /// <param name="progress">Recebe mensagens de etapa (ex.: reparo das fontes do winget) para mostrar na tela.</param>
+    public static async Task<(bool Ok, string Message)> InstallAsync(InstallableApp app, CancellationToken ct, bool upgrade = false,
+                                                                     IProgress<string>? progress = null)
     {
         if (!string.IsNullOrEmpty(app.GitHubRepo))
         {
             return await InstallFromGitHubAsync(app, ct);
         }
 
-        var psi = new ProcessStartInfo(WingetPath,
-            $"{(upgrade ? "upgrade" : "install")} --id {app.WingetId} -e --silent --accept-package-agreements --accept-source-agreements --disable-interactivity")
-        {
-            UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardOutput = true, RedirectStandardError = true,
-            StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
-        };
-        using var p = Process.Start(psi) ?? throw new InvalidOperationException("Não foi possível iniciar o winget.");
-        var outTask = p.StandardOutput.ReadToEndAsync(ct);
-        var errTask = p.StandardError.ReadToEndAsync(ct);
-        try { await p.WaitForExitAsync(ct); }
-        catch (OperationCanceledException) { try { p.Kill(true); } catch { } throw; }
-        string output = await outTask + await errTask;
+        // Num Windows recém-formatado as fontes do winget costumam vir quebradas/não inicializadas
+        // (erro 0x8A15004B "Failed when opening source(s)"). Verifica e repara uma vez por sessão.
+        var ready = await EnsureWingetReadyAsync(progress, ct);
+        if (!ready.Ok) return (false, ready.Message);
 
-        return p.ExitCode switch
+        progress?.Report(upgrade ? "Atualizando…" : "Instalando…");
+        var (code, output) = await RunWingetInstallAsync(app, upgrade, ct);
+
+        // A verificação passou mas a instalação ainda acusou erro de fonte: força o reparo e tenta de novo.
+        if (IsSourceError(code, output))
+        {
+            _wingetReady = false;
+            var fix = await EnsureWingetReadyAsync(progress, ct, force: true);
+            if (!fix.Ok) return (false, fix.Message);
+            progress?.Report("Fontes reparadas, tentando de novo…");
+            (code, output) = await RunWingetInstallAsync(app, upgrade, ct);
+        }
+
+        return code switch
         {
             0 => (true, "Instalado."),
             unchecked((int)0x8A15002B) or unchecked((int)0x8A150061) => (true, "Já estava instalado."),
             unchecked((int)0x8A150014) => (false, "Pacote não encontrado no winget."),
             unchecked((int)0x8A150008) => (false, "Falha no download: confira a internet e tente de novo."),
-            _ => (false, $"Falhou (código 0x{p.ExitCode:X8}). {LastLine(output)}".Trim()),
+            _ when IsSourceError(code, output) => (false, SourceErrorMessage),
+            _ => (false, $"Falhou (código 0x{code:X8}). {LastLine(output)}".Trim()),
         };
+    }
+
+    private static Task<(int Code, string Output)> RunWingetInstallAsync(InstallableApp app, bool upgrade, CancellationToken ct) =>
+        RunAsync(WingetPath,
+            $"{(upgrade ? "upgrade" : "install")} --id {app.WingetId} -e --source winget --silent " +
+            "--accept-package-agreements --accept-source-agreements --disable-interactivity", ct);
+
+    // ---------------------------------------------------------------------------------------------
+    // Reparo do winget (pós-formatação)
+    // ---------------------------------------------------------------------------------------------
+
+    private const string AppInstallerFamily = "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe";
+    private const string SourceErrorMessage =
+        "As fontes do winget continuam com erro (0x8A15004B) mesmo após o reparo. Atualize o \"Instalador de Aplicativo\" " +
+        "na Microsoft Store (botão abaixo), reinicie o PC e tente de novo.";
+
+    private static readonly SemaphoreSlim WingetGate = new(1, 1);
+    private static volatile bool _wingetReady;
+
+    /// <summary>Códigos do winget que indicam fonte quebrada, ausente ou não inicializada.</summary>
+    private static readonly HashSet<int> SourceErrorCodes = new()
+    {
+        unchecked((int)0x8A15000F), // SOURCE_DATA_MISSING
+        unchecked((int)0x8A150044), // SOURCE_OPEN_FAILED
+        unchecked((int)0x8A15004B), // FAILED_TO_OPEN_ALL_SOURCES ("try the 'source reset' command")
+    };
+
+    private static bool IsSourceError(int code, string output) =>
+        SourceErrorCodes.Contains(code)
+        || output.Contains("source reset", StringComparison.OrdinalIgnoreCase)
+        || output.Contains("opening source", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Garante que o winget existe e consegue abrir a fonte "winget". Em cascata, só avançando se a etapa anterior não resolver:
+    /// 1) registra o App Installer se o winget não existir; 2) <c>source reset --force</c> + <c>source update</c>;
+    /// 3) reinstala o pacote do catálogo (source.msix) direto da CDN da Microsoft; 4) atualiza o App Installer (aka.ms/getwinget).
+    /// O ThermoSync já roda como Administrador, então o reset das fontes funciona.
+    /// </summary>
+    public static async Task<(bool Ok, string Message)> EnsureWingetReadyAsync(IProgress<string>? progress, CancellationToken ct, bool force = false)
+    {
+        if (_wingetReady && !force) return (true, "");
+        await WingetGate.WaitAsync(ct);
+        try
+        {
+            if (_wingetReady && !force) return (true, "");
+
+            // Winget ausente (comum logo após formatar, antes da Store atualizar o App Installer).
+            if (FindWingetPath() == null)
+            {
+                progress?.Report("Ativando o winget (Instalador de Aplicativo)…");
+                await RegisterAppInstallerAsync(ct);
+            }
+            if (FindWingetPath() == null)
+            {
+                progress?.Report("Baixando o Instalador de Aplicativo (winget)… pode levar alguns minutos.");
+                await UpdateAppInstallerAsync(ct);
+            }
+            if (FindWingetPath() == null)
+                return (false, "O winget não está disponível neste PC. Instale o \"Instalador de Aplicativo\" pela Microsoft Store e tente de novo.");
+
+            progress?.Report("Verificando as fontes do winget…");
+            if (!force && await SourcesWorkAsync(ct)) return MarkReady();
+
+            progress?.Report("Reparando as fontes do winget (source reset)…");
+            await ResetSourcesAsync(ct);
+            if (await SourcesWorkAsync(ct)) return MarkReady();
+
+            progress?.Report("Reinstalando o catálogo de pacotes do winget…");
+            await InstallSourcePackagesAsync(ct);
+            await RunAsync(WingetPath, "source update", ct, TimeSpan.FromMinutes(5));
+            if (await SourcesWorkAsync(ct)) return MarkReady();
+
+            progress?.Report("Atualizando o Instalador de Aplicativo (winget)… pode levar alguns minutos.");
+            await UpdateAppInstallerAsync(ct);
+            await ResetSourcesAsync(ct);
+            if (await SourcesWorkAsync(ct)) return MarkReady();
+
+            return (false, SourceErrorMessage);
+        }
+        finally { WingetGate.Release(); }
+
+        static (bool, string) MarkReady() { _wingetReady = true; return (true, ""); }
+    }
+
+    /// <summary>Faz uma busca exata na fonte "winget": se a fonte abrir, está saudável (achar ou não o pacote).</summary>
+    private static async Task<bool> SourcesWorkAsync(CancellationToken ct)
+    {
+        var (code, output) = await RunAsync(WingetPath,
+            "search --id Microsoft.VCRedist.2015+.x64 -e --source winget --accept-source-agreements --disable-interactivity",
+            ct, TimeSpan.FromMinutes(3));
+        if (IsSourceError(code, output)) return false;
+        return code == 0 || code == unchecked((int)0x8A150014); // 0x8A150014 = nenhum pacote encontrado (fonte abriu)
+    }
+
+    private static async Task ResetSourcesAsync(CancellationToken ct)
+    {
+        await RunAsync(WingetPath, "source reset --force", ct, TimeSpan.FromMinutes(2));
+        await RunAsync(WingetPath, "source update", ct, TimeSpan.FromMinutes(5));
+    }
+
+    /// <summary>Re-registra o App Installer que já vem no Windows (cria o alias winget.exe).</summary>
+    private static Task RegisterAppInstallerAsync(CancellationToken ct) =>
+        RunPowerShellAsync($"Add-AppxPackage -RegisterByFamilyName -MainPackage {AppInstallerFamily}", ct, TimeSpan.FromMinutes(3));
+
+    /// <summary>Baixa e instala os pacotes do catálogo da fonte "winget" direto da CDN oficial da Microsoft.</summary>
+    private static async Task InstallSourcePackagesAsync(CancellationToken ct)
+    {
+        foreach (var name in new[] { "source.msix", "source2.msix" })
+        {
+            var file = await DownloadAsync($"https://cdn.winget.microsoft.com/cache/{name}", name, ct);
+            if (file == null) continue;
+            await RunPowerShellAsync($"Add-AppxPackage -Path {PsQuote(file)}", ct, TimeSpan.FromMinutes(3));
+            try { File.Delete(file); } catch { }
+        }
+    }
+
+    /// <summary>Baixa a versão mais recente do App Installer (winget) do GitHub oficial da Microsoft e instala.</summary>
+    private static async Task UpdateAppInstallerAsync(CancellationToken ct)
+    {
+        var file = await DownloadAsync("https://aka.ms/getwinget", "Microsoft.DesktopAppInstaller.msixbundle", ct);
+        if (file == null) return;
+        await RunPowerShellAsync($"Add-AppxPackage -Path {PsQuote(file)} -ForceApplicationShutdown", ct, TimeSpan.FromMinutes(10));
+        try { File.Delete(file); } catch { }
+    }
+
+    private static readonly HttpClient DownloadHttp = CreateDownloadClient();
+
+    private static HttpClient CreateDownloadClient()
+    {
+        var c = new HttpClient { Timeout = TimeSpan.FromMinutes(15) };
+        c.DefaultRequestHeaders.UserAgent.ParseAdd("ThermoSync-AppInstaller");
+        return c;
+    }
+
+    /// <summary>Baixa um arquivo para a pasta temporária. Devolve null em caso de falha (o reparo segue para a próxima etapa).</summary>
+    private static async Task<string?> DownloadAsync(string url, string fileName, CancellationToken ct)
+    {
+        try
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "ThermoSync_Installs");
+            Directory.CreateDirectory(dir);
+            string target = Path.Combine(dir, fileName);
+            using var res = await DownloadHttp.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+            if (!res.IsSuccessStatusCode) return null;
+            await using (var stream = await res.Content.ReadAsStreamAsync(ct))
+            await using (var file = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true))
+                await stream.CopyToAsync(file, ct);
+            return target;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch { return null; }
+    }
+
+    private static string PsQuote(string s) => "'" + s.Replace("'", "''") + "'";
+
+    private static Task<(int Code, string Output)> RunPowerShellAsync(string command, CancellationToken ct, TimeSpan timeout) =>
+        RunAsync("powershell.exe", $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"{command.Replace("\"", "\\\"")}\"", ct, timeout);
+
+    /// <summary>
+    /// Executa um processo oculto e devolve código de saída + saída completa. Com <paramref name="timeout"/>, mata o processo
+    /// se passar do tempo (devolve código -1) para o reparo nunca travar a tela.
+    /// </summary>
+    private static async Task<(int Code, string Output)> RunAsync(string exe, string args, CancellationToken ct, TimeSpan? timeout = null)
+    {
+        var psi = new ProcessStartInfo(exe, args)
+        {
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
+        };
+        Process? p;
+        try { p = Process.Start(psi); }
+        catch (Exception ex) { return (-1, ex.Message); }
+        if (p == null) return (-1, $"Não foi possível iniciar {Path.GetFileName(exe)}.");
+
+        using (p)
+        {
+            try { p.StandardInput.Close(); } catch { } // qualquer pergunta interativa recebe EOF em vez de travar
+
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            if (timeout is { } t) cts.CancelAfter(t);
+
+            var outTask = p.StandardOutput.ReadToEndAsync();
+            var errTask = p.StandardError.ReadToEndAsync();
+            try { await p.WaitForExitAsync(cts.Token); }
+            catch (OperationCanceledException)
+            {
+                try { p.Kill(true); } catch { }
+                if (ct.IsCancellationRequested) throw;
+                return (-1, "Tempo esgotado.");
+            }
+            string output = await outTask + await errTask;
+            return (p.ExitCode, output);
+        }
     }
 
     private static async Task<(bool Ok, string Message)> InstallFromGitHubAsync(InstallableApp app, CancellationToken ct)

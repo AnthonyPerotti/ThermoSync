@@ -23,11 +23,12 @@ public partial class MainWindow
 
         bool winget = AppInstaller.WingetAvailable;
         BtnAppsStore.Visibility = winget ? Visibility.Collapsed : Visibility.Visible;
-        BtnAppsInstall.IsEnabled = winget || (_installApps.Any(a => !string.IsNullOrEmpty(a.GitHubRepo)));
+        // Mesmo sem winget o botão fica ativo: ao instalar, o ThermoSync tenta ativar/baixar o winget sozinho.
+        BtnAppsInstall.IsEnabled = true;
         int installed = _installApps.Count(a => a.Installed);
         AppsStatus.Text = winget
             ? $"{installed} de {_installApps.Count} já instalados. Marque o que deseja e clique em INSTALAR SELECIONADOS."
-            : $"{installed} de {_installApps.Count} já instalados. O winget não foi encontrado no sistema (apps do GitHub podem ser instalados direto; para os demais pacotes, use o botão da Microsoft Store abaixo).";
+            : $"{installed} de {_installApps.Count} já instalados. O winget não foi encontrado: ao instalar, o ThermoSync tenta ativá-lo sozinho (se não der, use o botão da Microsoft Store abaixo).";
     }
 
     private void BtnAppsAll_Click(object sender, RoutedEventArgs e)
@@ -75,9 +76,11 @@ public partial class MainWindow
             if (_appsStop) { app.Status = "Não instalado (parado)."; continue; }
             AppsStatus.Text = $"Instalando {app.Name} ({done + 1} de {sel.Count})… baixando do site oficial, pode levar alguns minutos.";
             app.Status = "Instalando…";
+            var current = app;
+            var progress = new Progress<string>(m => current.Status = m);
             try
             {
-                var (success, msg) = await AppInstaller.InstallAsync(app, CancellationToken.None);
+                var (success, msg) = await AppInstaller.InstallAsync(app, CancellationToken.None, progress: progress);
                 app.Status = msg;
                 if (success) { ok++; app.Selected = false; }
                 else failed.Add(app.Name);
@@ -88,6 +91,7 @@ public partial class MainWindow
         }
 
         AppInstaller.RefreshInstalled(_installApps);
+        BtnAppsStore.Visibility = AppInstaller.WingetAvailable ? Visibility.Collapsed : Visibility.Visible;
         _appsBusy = false;
         BtnAppsInstall.Content = "INSTALAR SELECIONADOS";
         BtnAppsInstall.IsEnabled = true;

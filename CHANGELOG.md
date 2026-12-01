@@ -1,5 +1,14 @@
 ﻿# Registro de Mudancas - ThermoSync
 
+## Versao 1.6.7
+
+### Reparo Automatico do WinGet Apos Formatar (SYNC TOOLS / SYNC MAKER)
+- Corrigida a falha em que todas as instalacoes via winget terminavam com `0x8A15004B` ("Failed when opening source(s); try the 'source reset' command") em um Windows recem-formatado.
+- Antes da primeira instalacao da sessao, o `AppInstaller.cs` verifica se a fonte `winget` abre. Se nao abrir, repara em cascata: `winget source reset --force` + `winget source update`; reinstalacao do catalogo (`source.msix`/`source2.msix`) direto da CDN da Microsoft; e, por ultimo, atualizacao do Instalador de Aplicativo (`aka.ms/getwinget`).
+- Se o winget nao existir no PC, o ThermoSync tenta registrar o Instalador de Aplicativo nativo (`Add-AppxPackage -RegisterByFamilyName`) e, se preciso, baixa a versao mais recente. O botao INSTALAR SELECIONADOS deixa de ficar bloqueado sem winget.
+- As instalacoes agora usam `--source winget` (evita depender da fonte `msstore`) e, se ainda acusarem erro de fonte, o reparo e forcado e o app e reinstalado automaticamente uma vez.
+- O status de cada app mostra a etapa do reparo em andamento; comandos auxiliares tem tempo limite para nunca travar a tela.
+
 ## Versao 1.6.6
 
 ### Filtragem Estrita do Alerta de Ventoinha Parada para CPU Fan (SYNC FAN / SETTINGS)
