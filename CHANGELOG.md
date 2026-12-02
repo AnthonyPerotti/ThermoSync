@@ -1,5 +1,22 @@
 ﻿# Registro de Mudancas - ThermoSync
 
+## Versao 1.6.8
+
+### Discos: S.M.A.R.T. completo
+- Leitura direta do log de saude NVMe e dos atributos S.M.A.R.T. de SSDs e HDs SATA.
+- Novas informacoes em cada disco: tempo ligado, vezes que foi ligado, desligamentos inesperados, total gravado e lido (em GB/TB), comandos de leitura/escrita, tempo ocupado do controlador, area reserva, erros de integridade, setores realocados, pendentes e incorrigiveis, erros de cabo (CRC), tempo acima da temperatura de alerta e critica, todos os sensores de temperatura, rotacao, tamanho de setor, tabela de particoes, data de fabricacao e espaco livre de cada unidade.
+- Novos avisos no selo de saude: alerta critico do NVMe, area reserva abaixo do limite, setores pendentes/incorrigiveis, setores realocados e erros de CRC (cabo SATA).
+- Dados organizados em 3 colunas; o relatorio exportado inclui tudo.
+
+### SYNC BENCH > Disco: setores defeituosos
+- Novo teste somente leitura (modo rapido de 10% ou completo, com cancelamento) que aponta setores ilegiveis e leituras lentas.
+
+### Melhorias gerais
+- Clock da CPU na Visao Geral, overlay e SYNC BENCH agora e a media dos nucleos ativos (carga a partir de 10%), como no Gerenciador de Tarefas.
+- Sistema: data de instalacao do Windows e bloco "Computador / notebook" com fabricante, modelo, familia e SKU.
+- Janela maximizada nao fica mais atras da barra de tarefas, em qualquer lado da tela.
+- Stress test: registro redimensionavel (arraste a divisoria) e linha com CPU, GPU e RAM da maquina.
+
 ## Versao 1.6.7
 
 ### Reparo Automatico do WinGet Apos Formatar (SYNC TOOLS / SYNC MAKER)
