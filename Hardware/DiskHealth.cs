@@ -51,6 +51,12 @@ public static class DiskHealth
         public long? PowerOnHours, ReadErr, WriteErr, ReadErrUncorrected, WriteErrUncorrected, StartStop;
         public double? WrittenGb, ReadGb;
         public string Letters = "";
+        public List<string> LetterList = new();
+        public SmartData? Smart;
+        public long? Rpm, LogicalSector, PhysicalSector, LoadUnload;
+        public double? ReadLatMax, WriteLatMax, FlushLatMax;
+        public string Manufactured = "", PartitionStyle = "";
+        public bool IsBoot, IsSystem;
     }
 
     public static List<DiskHealthCard> Read(IEnumerable<SensorRow>? sensors = null)
@@ -95,7 +101,24 @@ public static class DiskHealth
                     r.Media = Convert.ToInt32(d["MediaType"] ?? 0) switch { 3 => "HDD", 4 => "SSD", 5 => "SCM", _ => "" };
                     int bus = Convert.ToInt32(d["BusType"] ?? 0);
                     r.Bus = bus switch { 17 => "NVMe", 11 => "SATA", 7 => "USB", 10 => "SAS", 8 => "RAID", _ => r.Bus };
+                    var rpm = Num(d["SpindleSpeed"]);
+                    r.Rpm = rpm is > 0 and < 30000 ? (long)rpm : null;
+                    r.LogicalSector = (long?)Num(d["LogicalSectorSize"]);
+                    r.PhysicalSector = (long?)Num(d["PhysicalSectorSize"]);
                 }
+
+            try
+            {
+                using var sd = new ManagementObjectSearcher(scope, new ObjectQuery("SELECT Number, PartitionStyle, IsBoot, IsSystem FROM MSFT_Disk"));
+                foreach (ManagementObject d in sd.Get())
+                {
+                    if (!raws.TryGetValue(Convert.ToInt32(d["Number"] ?? -1), out var r)) continue;
+                    r.PartitionStyle = Convert.ToInt32(d["PartitionStyle"] ?? 0) switch { 1 => "MBR", 2 => "GPT", _ => "" };
+                    r.IsBoot = d["IsBoot"] is bool b1 && b1;
+                    r.IsSystem = d["IsSystem"] is bool b2 && b2;
+                }
+            }
+            catch { }
 
             using (var s = new ManagementObjectSearcher(scope, new ObjectQuery("SELECT * FROM MSFT_StorageReliabilityCounter")))
                 foreach (ManagementObject c in s.Get())
@@ -112,9 +135,37 @@ public static class DiskHealth
                     r.ReadErrUncorrected = (long?)Num(c["ReadErrorsUncorrected"]);
                     r.WriteErrUncorrected = (long?)Num(c["WriteErrorsUncorrected"]);
                     r.StartStop = (long?)Num(c["StartStopCycleCount"]);
+                    r.LoadUnload = (long?)Num(c["LoadUnloadCycleCount"]);
+                    r.ReadLatMax = Num(c["ReadLatencyMax"]);
+                    r.WriteLatMax = Num(c["WriteLatencyMax"]);
+                    r.FlushLatMax = Num(c["FlushLatencyMax"]);
+                    r.Manufactured = c["ManufactureDate"]?.ToString()?.Trim() ?? "";
                 }
         }
         catch { /* sem a API de armazenamento (ou sem permissão): segue só com o resto */ }
+
+        // 2b) S.M.A.R.T. completo: log de saúde NVMe pelo driver e atributos ATA pelo WMI
+        foreach (var r in raws.Values.Where(r => r.Bus == "NVMe"))
+            try { r.Smart = DiskSmart.ReadNvme(r.Index); } catch { }
+        try
+        {
+            var ata = DiskSmart.ReadAtaAll();
+            foreach (var r in raws.Values.Where(r => r.Smart == null && r.Pnp.Length > 0))
+                r.Smart = ata.FirstOrDefault(kv => kv.Key.StartsWith(r.Pnp, StringComparison.OrdinalIgnoreCase)).Value;
+        }
+        catch { }
+        foreach (var r in raws.Values)
+        {
+            if (r.Smart is not { } sm) continue;
+            r.PowerOnHours ??= sm.PowerOnHours;
+            r.Temp ??= sm.Temperature;
+            r.StartStop ??= sm.StartStop;
+            r.LoadUnload ??= sm.LoadCycles;
+            if (sm.PercentUsed is double pu) r.Wear ??= Math.Min(100, pu);
+            else if (sm.LifeLeft is double ll) r.Wear ??= 100 - ll;
+            r.WrittenGb ??= sm.WrittenGb;
+            r.ReadGb ??= sm.ReadGb;
+        }
 
         // 3) S.M.A.R.T. "falha prevista" (o disco avisa que vai falhar)
         try
@@ -152,9 +203,9 @@ public static class DiskHealth
                     if (used != null) r.Wear = used;
                     else if (left != null) r.Wear = 100 - left;
                 }
-                r.WrittenGb = mine.FirstOrDefault(x => x.Name.Contains("Data Written", StringComparison.OrdinalIgnoreCase) ||
+                r.WrittenGb ??= mine.FirstOrDefault(x => x.Name.Contains("Data Written", StringComparison.OrdinalIgnoreCase) ||
                                                        x.Name.Contains("Host Writes", StringComparison.OrdinalIgnoreCase))?.RawValue;
-                r.ReadGb = mine.FirstOrDefault(x => x.Name.Contains("Data Read", StringComparison.OrdinalIgnoreCase) ||
+                r.ReadGb ??= mine.FirstOrDefault(x => x.Name.Contains("Data Read", StringComparison.OrdinalIgnoreCase) ||
                                                     x.Name.Contains("Host Reads", StringComparison.OrdinalIgnoreCase))?.RawValue;
             }
         }
@@ -201,7 +252,11 @@ public static class DiskHealth
                     l.Add(letter);
                 }
         foreach (var kv in letters)
-            if (raws.TryGetValue(kv.Key, out var r)) r.Letters = string.Join(" ", kv.Value.Distinct().OrderBy(x => x));
+            if (raws.TryGetValue(kv.Key, out var r))
+            {
+                r.LetterList = kv.Value.Distinct().OrderBy(x => x).ToList();
+                r.Letters = string.Join(" ", r.LetterList);
+            }
     }
 
     private static string? RefId(object? reference)
@@ -216,7 +271,7 @@ public static class DiskHealth
         bool isUsb = r.Bus == "USB";
         var crit = new List<string>();
         var warn = new List<string>();
-        bool anyData = r.Health != 5 || r.PredictFail != null || r.Wear != null || r.Temp != null || r.PowerOnHours != null;
+        bool anyData = r.Health != 5 || r.PredictFail != null || r.Wear != null || r.Temp != null || r.PowerOnHours != null || r.Smart != null;
 
         if (r.PredictFail == true) crit.Add("O próprio disco avisa (S.M.A.R.T.) que deve falhar em breve. Faça backup agora.");
         if (r.Health == 2) crit.Add("O Windows classifica o disco como NÃO saudável.");
@@ -236,6 +291,28 @@ public static class DiskHealth
         if (r.ReadErrUncorrected > 0 || r.WriteErrUncorrected > 0)
             warn.Add($"Erros não corrigidos: {r.ReadErrUncorrected ?? 0} de leitura e {r.WriteErrUncorrected ?? 0} de escrita.");
 
+        if (r.Smart is { } sm)
+        {
+            if (sm.CriticalWarning is int cw && cw != 0)
+            {
+                var bits = new List<string>();
+                if ((cw & 0x01) != 0) bits.Add("área reserva abaixo do limite");
+                if ((cw & 0x02) != 0) bits.Add("temperatura fora do limite");
+                if ((cw & 0x04) != 0) bits.Add("confiabilidade degradada");
+                if ((cw & 0x08) != 0) bits.Add("disco em modo somente leitura");
+                if ((cw & 0x10) != 0) bits.Add("falha no backup de memória volátil");
+                crit.Add("O SSD NVMe emitiu alerta crítico: " + (bits.Count > 0 ? string.Join(", ", bits) : $"código 0x{cw:X2}") + ".");
+            }
+            if (sm.AvailableSpare is double sp && sm.AvailableSpareThreshold is double thr && thr > 0 && sp <= thr && (sm.CriticalWarning & 1) == 0)
+                crit.Add($"Área reserva em {sp:0}% (limite {thr:0}%): o SSD está sem blocos de troca.");
+            if (sm.MediaErrors > 0)
+                warn.Add($"{sm.MediaErrors:N0} erro(s) de integridade de dados registrados pelo SSD.");
+            if (sm.Pending > 0) crit.Add($"{sm.Pending:N0} setor(es) pendente(s): o disco não conseguiu ler esses setores. Faça backup.");
+            if (sm.Uncorrectable > 0) crit.Add($"{sm.Uncorrectable:N0} setor(es) incorrigível(is) encontrados.");
+            if (sm.Reallocated > 0) warn.Add($"{sm.Reallocated:N0} setor(es) realocado(s): o disco já trocou setores ruins por reservas.");
+            if (sm.CrcErrors > 0) warn.Add($"{sm.CrcErrors:N0} erro(s) de comunicação (CRC): costuma ser cabo SATA ruim ou mal encaixado.");
+        }
+
         DiskVerdict v = crit.Count > 0 ? DiskVerdict.Critical
                       : warn.Count > 0 ? DiskVerdict.Warning
                       : anyData ? DiskVerdict.Good : DiskVerdict.Unknown;
@@ -252,14 +329,36 @@ public static class DiskHealth
 
         var metrics = new List<KeyValuePair<string, string>>();
         void M(string k, string? val) { if (val != null) metrics.Add(new(k, val)); }
-        M("Temperatura", r.Temp is double tt ? $"{tt:0} °C" + (r.TempMax is double tm && tm > 0 ? $" (máx. registrado {tm:0})" : "") : null);
+        var sm2 = r.Smart;
+        // --- uso e vida ---
+        M("Tempo ligado", r.PowerOnHours is long h ? FmtHours(h) : null);
+        M("Vezes que foi ligado", sm2?.PowerCycles is long pc ? $"{pc:N0}" : null);
+        M("Desligamentos inesperados", sm2?.UnsafeShutdowns is long us ? $"{us:N0}" + (sm2.PowerCycles is long pc2 && pc2 > 0 ? $" ({100.0 * us / pc2:0.#}% das vezes)" : "") : null);
+        M("Total gravado", r.WrittenGb is double wg && wg > 0 ? FmtGb(wg) : null);
+        M("Total lido", r.ReadGb is double rg && rg > 0 ? FmtGb(rg) : null);
+        M("Gravado na memória NAND", sm2?.NandWrittenGb is long ng && ng > 0 ? FmtGb(ng) : null);
+        M("Comandos de leitura / escrita", sm2?.HostReadCmds is long hr && sm2.HostWriteCmds is long hw ? $"{FmtCount(hr)} / {FmtCount(hw)}" : null);
+        M("Tempo ocupado do controlador", sm2?.BusyMinutes is long bm && bm > 0 ? FmtHours(bm / 60) : null);
+        M("Ciclos liga/desliga do motor", r.StartStop is long ss ? $"{ss:N0}" : null);
+        M("Ciclos de estacionamento da cabeça", r.LoadUnload is long lu && lu > 0 ? $"{lu:N0}" : null);
+        // --- saúde ---
         if (r.Wear is double wr) { M("Desgaste", $"{wr:0}%"); M("Vida útil restante", $"{Math.Max(0, 100 - wr):0}%"); }
-        M("Horas ligado", r.PowerOnHours is long h ? $"{h:N0} h ({h / 24.0:N0} dias)" : null);
-        M("Ciclos liga/desliga", r.StartStop is long ss ? $"{ss:N0}" : null);
+        M("Área reserva disponível", sm2?.AvailableSpare is double asp ? $"{asp:0}%" + (sm2.AvailableSpareThreshold is double ast && ast > 0 ? $" (alerta em {ast:0}%)" : "") : null);
+        M("Erros de integridade de mídia", sm2?.MediaErrors is long me ? $"{me:N0}" : null);
+        M("Entradas no log de erros", sm2?.ErrorLogEntries is long el ? $"{el:N0}" : null);
+        M("Setores realocados", sm2?.Reallocated is long ra ? $"{ra:N0}" + (sm2.ReallocEvents is long rev && rev > 0 ? $" ({rev:N0} eventos)" : "") : null);
+        M("Setores pendentes", sm2?.Pending is long pe ? $"{pe:N0}" : null);
+        M("Setores incorrigíveis", sm2?.Uncorrectable is long un ? $"{un:N0}" : null);
+        M("Erros de cabo/interface (CRC)", sm2?.CrcErrors is long crc ? $"{crc:N0}" : null);
+        M("Tentativas de girar o motor", sm2?.SpinRetry is long sr && sr > 0 ? $"{sr:N0}" : null);
         M("Erros de leitura", r.ReadErr is long re ? $"{re:N0}" + (r.ReadErrUncorrected is long ru && ru > 0 ? $" ({ru:N0} não corrigidos)" : "") : null);
         M("Erros de escrita", r.WriteErr is long we ? $"{we:N0}" + (r.WriteErrUncorrected is long wu && wu > 0 ? $" ({wu:N0} não corrigidos)" : "") : null);
-        M("Total gravado", r.WrittenGb is double wg && wg > 0 ? $"{wg:N0} GB" : null);
-        M("Total lido", r.ReadGb is double rg && rg > 0 ? $"{rg:N0} GB" : null);
+        // --- temperatura ---
+        M("Temperatura", r.Temp is double tt ? $"{tt:0} °C" + (r.TempMax is double tm && tm > 0 ? $" (máx. registrado {tm:0})" : "") : null);
+        M("Sensores de temperatura", sm2 is { ExtraTemps.Count: > 1 } ? string.Join(" · ", sm2.ExtraTemps.Select(x => $"{x:0} °C")) : null);
+        M("Tempo acima da temp. de alerta", sm2?.WarnTempMinutes is long wt ? FmtMinutes(wt) : null);
+        M("Tempo acima da temp. crítica", sm2?.CritTempMinutes is long ct ? FmtMinutes(ct) : null);
+        M("Latência máx. leitura / escrita", r.ReadLatMax is double rl && r.WriteLatMax is double wl && (rl > 0 || wl > 0) ? $"{rl:N0} / {wl:N0} ms" : null);
 
         // SSD lifetime projection based on daily write rate and wear
         double? projectedLifeYears = null;
@@ -287,7 +386,27 @@ public static class DiskHealth
         }
         M("Falha prevista (S.M.A.R.T.)", r.PredictFail is bool pf ? (pf ? "SIM" : "Não") : null);
         M("Saúde segundo o Windows", r.Health switch { 0 => "Saudável", 1 => "Atenção", 2 => "Não saudável", _ => null });
+        // --- técnico ---
         M("Firmware", r.Firmware.Length > 0 ? r.Firmware : null);
+        M("Número de série", r.Serial.Length > 0 ? r.Serial : null);
+        M("Rotação", r.Rpm is long rpm ? $"{rpm:N0} RPM" : null);
+        M("Setor lógico / físico", r.LogicalSector is long ls && r.PhysicalSector is long ps && ls > 0 ? $"{ls} / {ps} bytes" : null);
+        M("Tabela de partições", r.PartitionStyle.Length > 0
+            ? r.PartitionStyle + (r.IsSystem || r.IsBoot ? " · disco do Windows" : "") : null);
+        M("Data de fabricação", r.Manufactured.Length > 0 ? r.Manufactured : null);
+        foreach (var letter in r.LetterList)
+        {
+            try
+            {
+                var di = new System.IO.DriveInfo(letter);
+                if (!di.IsReady) continue;
+                double used = 1 - (double)di.TotalFreeSpace / Math.Max(1, di.TotalSize);
+                M($"Unidade {letter} ({di.DriveFormat})",
+                  $"{FmtSize(di.TotalFreeSpace)} livres de {FmtSize(di.TotalSize)} ({used:P0} usado)");
+            }
+            catch { }
+        }
+        M("Fonte do S.M.A.R.T.", sm2?.Source);
 
         return new DiskHealthCard
         {
@@ -302,6 +421,26 @@ public static class DiskHealth
             Metrics = metrics,
         };
     }
+
+    private static string FmtHours(long h)
+    {
+        if (h < 48) return $"{h:N0} h";
+        double days = h / 24.0;
+        return days >= 365
+            ? $"{h:N0} h ({days / 365.25:0.0} anos)"
+            : $"{h:N0} h ({days:N0} dias)";
+    }
+
+    private static string FmtMinutes(long m) => m < 60 ? $"{m:N0} min" : $"{m / 60.0:N1} h";
+
+    private static string FmtGb(double gb) => gb >= 1000 ? $"{gb / 1000:N2} TB" : $"{gb:N0} GB";
+
+    private static string FmtCount(long n) => n switch
+    {
+        >= 1_000_000_000 => $"{n / 1e9:0.##} bi",
+        >= 1_000_000 => $"{n / 1e6:0.#} mi",
+        _ => $"{n:N0}"
+    };
 
     private static string FmtSize(long b)
     {
